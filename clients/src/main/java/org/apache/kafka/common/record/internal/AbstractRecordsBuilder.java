@@ -32,7 +32,9 @@ import static org.apache.kafka.common.utils.Utils.wrapNullable;
 /**
  * Holds the record append, size-estimation and producer-state logic shared by record builders.
  * Subclasses decide how the batch is finished by implementing {@link #build()}, {@link #close()} and
- * {@link #abort()}. {@link MemoryRecordsBuilder} is the single-buffer implementation.
+ * {@link #abort()}. {@link MemoryRecordsBuilder} is the single-buffer implementation. The v2 batch
+ * header is written by {@link #writeDefaultBatchHeader}, with the CRC left to the subclass
+ * ({@link #checksum}) because it depends on how the batch's bytes are laid out.
  */
 public abstract class AbstractRecordsBuilder implements AutoCloseable {
     private static final float COMPRESSION_RATE_ESTIMATION_FACTOR = 1.05f;
@@ -73,7 +75,7 @@ public abstract class AbstractRecordsBuilder implements AutoCloseable {
     protected Long lastOffset = null;
     protected Long baseTimestamp = null;
 
-    protected MemoryRecords builtRecords;
+    protected BaseRecords builtRecords;
     protected boolean aborted = false;
 
     protected AbstractRecordsBuilder(ByteBufferOutputStream bufferStream,
@@ -233,6 +235,42 @@ public abstract class AbstractRecordsBuilder implements AutoCloseable {
     }
 
     /**
+     * Writes the v2 batch header into {@code buffer} at {@link #initialPosition}: every field, and then
+     * the CRC, which the subclass computes over the bytes it holds (see {@link #checksum}). The header
+     * always fits in {@code buffer}, since its {@link #batchHeaderSizeInBytes} were reserved at
+     * construction. The buffer's position is left unchanged.
+     *
+     * @param buffer the buffer holding the start of the batch
+     * @param size   the total size of the batch including the header
+     */
+    protected final void writeDefaultBatchHeader(ByteBuffer buffer, int size) {
+        int offsetDelta = (int) (lastOffset - baseOffset);
+
+        final long maxTimestamp;
+        if (timestampType == TimestampType.LOG_APPEND_TIME)
+            maxTimestamp = logAppendTime;
+        else
+            maxTimestamp = this.maxTimestamp;
+
+        int pos = buffer.position();
+        buffer.position(initialPosition);
+        DefaultRecordBatch.writeHeaderFieldsExceptCrc(buffer, baseOffset, offsetDelta, size, magic, compression.type(), timestampType,
+                baseTimestamp, maxTimestamp, producerId, producerEpoch, baseSequence, isTransactional, isControlBatch,
+                hasDeleteHorizonMs(), partitionLeaderEpoch, numRecords);
+        buffer.position(pos);
+
+        long crc = checksum(initialPosition + DefaultRecordBatch.ATTRIBUTES_OFFSET, size - DefaultRecordBatch.ATTRIBUTES_OFFSET);
+        buffer.putInt(initialPosition + DefaultRecordBatch.CRC_OFFSET, (int) crc);
+    }
+
+    /**
+     * The CRC32C of the {@code length} bytes this builder has written starting at {@code offset}, where
+     * {@code offset} counts from the start of the underlying stream. Called once the header fields are in
+     * place, since the CRC covers part of the header.
+     */
+    protected abstract long checksum(int offset, int length);
+
+    /**
      * Append a new record at the given offset.
      */
     protected void appendWithOffset(long offset, boolean isControlRecord, long timestamp, ByteBuffer key,
@@ -346,7 +384,7 @@ public abstract class AbstractRecordsBuilder implements AutoCloseable {
 
     protected void ensureOpenForRecordAppend() {
         if (appendStream == CLOSED_STREAM)
-            throw new IllegalStateException("Tried to append a record, but MemoryRecordsBuilder is closed for record appends");
+            throw new IllegalStateException("Tried to append a record, but " + getClass().getSimpleName() + " is closed for record appends");
     }
 
     /**

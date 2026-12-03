@@ -27,7 +27,7 @@ import org.apache.kafka.common.message.VotersRecord;
 import org.apache.kafka.common.protocol.MessageUtil;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.utils.Utils;
-import org.apache.kafka.common.utils.internals.ByteBufferOutputStream;
+import org.apache.kafka.common.utils.internals.Crc32C;
 import org.apache.kafka.common.utils.internals.SingleByteBufferOutputStream;
 
 import java.io.IOException;
@@ -48,9 +48,9 @@ public class MemoryRecordsBuilder extends AbstractRecordsBuilder {
     // Used to hold a reference to the underlying ByteBuffer so that we can write the record batch header and access
     // the written bytes. ByteBufferOutputStream allocates a new ByteBuffer if the existing one is not large enough,
     // so it's not safe to hold a direct reference to the underlying ByteBuffer.
-    private final ByteBufferOutputStream bufferStream;
+    private final SingleByteBufferOutputStream bufferStream;
 
-    public MemoryRecordsBuilder(ByteBufferOutputStream bufferStream,
+    public MemoryRecordsBuilder(SingleByteBufferOutputStream bufferStream,
                                 byte magic,
                                 Compression compression,
                                 TimestampType timestampType,
@@ -70,7 +70,7 @@ public class MemoryRecordsBuilder extends AbstractRecordsBuilder {
         this.bufferStream = bufferStream;
     }
 
-    public MemoryRecordsBuilder(ByteBufferOutputStream bufferStream,
+    public MemoryRecordsBuilder(SingleByteBufferOutputStream bufferStream,
                                 byte magic,
                                 Compression compression,
                                 TimestampType timestampType,
@@ -136,14 +136,6 @@ public class MemoryRecordsBuilder extends AbstractRecordsBuilder {
     }
 
     /**
-     * The underlying output stream, exposed so the incremental strategy can manage its
-     * chunk-backed stream.
-     */
-    public ByteBufferOutputStream bufferStream() {
-        return bufferStream;
-    }
-
-    /**
      * Close this builder and return the resulting buffer.
      * @return The built log buffer
      */
@@ -153,7 +145,7 @@ public class MemoryRecordsBuilder extends AbstractRecordsBuilder {
             throw new IllegalStateException("Attempting to build an aborted record batch");
         }
         close();
-        return builtRecords;
+        return (MemoryRecords) builtRecords;
     }
 
 
@@ -264,23 +256,19 @@ public class MemoryRecordsBuilder extends AbstractRecordsBuilder {
         ensureOpenForRecordBatchWrite();
         ByteBuffer buffer = bufferStream.buffer();
         int pos = buffer.position();
-        buffer.position(initialPosition);
         int size = pos - initialPosition;
         int writtenCompressed = size - DefaultRecordBatch.RECORD_BATCH_OVERHEAD;
-        int offsetDelta = (int) (lastOffset - baseOffset);
 
-        final long maxTimestamp;
-        if (timestampType == TimestampType.LOG_APPEND_TIME)
-            maxTimestamp = logAppendTime;
-        else
-            maxTimestamp = this.maxTimestamp;
+        writeDefaultBatchHeader(buffer, size);
 
-        DefaultRecordBatch.writeHeader(buffer, baseOffset, offsetDelta, size, magic, compression.type(), timestampType,
-                baseTimestamp, maxTimestamp, producerId, producerEpoch, baseSequence, isTransactional, isControlBatch,
-                hasDeleteHorizonMs(), partitionLeaderEpoch, numRecords);
-
-        buffer.position(pos);
         return writtenCompressed;
+    }
+
+    @Override
+    protected long checksum(int offset, int length) {
+        ByteBuffer buffer = bufferStream.buffer();
+        // Crc32C.compute takes its offset relative to the buffer's position
+        return Crc32C.compute(buffer, offset - buffer.position(), length);
     }
 
     /**
